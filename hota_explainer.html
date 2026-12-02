@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How HOTA builds its per-frame matrix</title>
+<style>
+  :root { --bg:#fafaf7; --fg:#1d1d1b; --mut:#6b6b66; --line:#d9d8d0; --A:#1f7a4d; --B:#c2571a; --T:#3b5bdb; --hi:#fff3bf; --bad:#c92a2a; --good:#2b8a3e; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#1a1a18; --fg:#ecebe4; --mut:#9a998f; --line:#3a3a35; --A:#51cf8f; --B:#ff9a5c; --T:#8aa4ff; --hi:#4a4220; --bad:#ff8787; --good:#69db7c; } }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:24px; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, sans-serif; max-width:980px; margin-inline:auto; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  h2 { font-size:15px; margin:0 0 8px; }
+  p.sub { color:var(--mut); margin:0 0 18px; }
+  .card { border:1px solid var(--line); border-radius:10px; padding:14px 16px; margin-bottom:14px; }
+  .row { display:flex; gap:14px; flex-wrap:wrap; }
+  .row > .card { flex:1 1 260px; margin-bottom:0; }
+  .controls { display:flex; align-items:center; gap:12px; margin-bottom:14px; flex-wrap:wrap; }
+  button { font:inherit; padding:6px 14px; border:1px solid var(--line); background:var(--bg); color:var(--fg); border-radius:8px; cursor:pointer; }
+  button:hover { background:var(--hi); }
+  input[type=range] { flex:1; min-width:160px; }
+  table { border-collapse:collapse; font-variant-numeric:tabular-nums; }
+  th, td { padding:5px 10px; text-align:center; border:1px solid var(--line); min-width:64px; }
+  th { color:var(--mut); font-weight:600; background:transparent; }
+  th.A { color:var(--A); } th.B { color:var(--B); } th.T { color:var(--T); }
+  td.pick { background:var(--hi); font-weight:700; outline:2px solid var(--fg); outline-offset:-2px; }
+  td.dim { color:var(--mut); }
+  tr.future td { color:var(--mut); opacity:.55; }
+  tr.now td { background:var(--hi); }
+  .note { color:var(--mut); font-size:13px; margin:8px 0 0; }
+  .verdict { padding:10px 14px; border-radius:8px; border:1px solid var(--line); margin-top:10px; }
+  .verdict.flip { border-color:var(--bad); }
+  .verdict.same { border-color:var(--good); }
+  svg { width:100%; max-width:560px; height:auto; display:block; margin:0 auto; }
+  code { background:var(--hi); padding:1px 5px; border-radius:4px; }
+  .tag { display:inline-block; font-size:12px; padding:1px 8px; border:1px solid var(--line); border-radius:999px; color:var(--mut); margin-left:6px; vertical-align:middle; }
+</style>
+</head>
+<body>
+<h1>How HOTA builds its per-frame matrix</h1>
+<p class="sub">A toy video with 2 real objects (A, B) and a tracker with 2 IDs (T1, T2). Move through the frames and watch where each matrix comes from.</p>
+
+<div class="card">
+  <div class="controls">
+    <button id="prev">&larr; prev</button>
+    <input id="slider" type="range" min="0" max="4" value="2">
+    <button id="next">next &rarr;</button>
+    <strong id="flabel"></strong>
+  </div>
+  <svg id="scene" viewBox="0 0 320 150" role="img" aria-label="Boxes for the current frame"></svg>
+  <p class="note">Solid boxes: ground truth (A, B). Dashed boxes: tracker output (T1, T2). A moves right, B moves left. They cross in frame 2, where the tracker's boxes are a little off, so it is unclear by overlap alone which tracker box belongs to which object. The tracker is actually right all along: T1 follows A and T2 follows B in every frame.</p>
+</div>
+
+<div class="row">
+  <div class="card">
+    <h2>1. This frame's IoU <span class="tag">per frame</span></h2>
+    <div id="iou"></div>
+    <p class="note">Plain box overlap between each GT box and each tracker box in this frame only.</p>
+  </div>
+  <div class="card">
+    <h2>2. Global alignment score <span class="tag">whole video, one table</span></h2>
+    <div id="glob"></div>
+    <p class="note">Same table in every frame. Built by adding up over <em>all</em> frames, including the ones after the one you're viewing. It is never solved. It only gets multiplied in.</p>
+  </div>
+  <div class="card">
+    <h2>3. Product &rarr; matrix HOTA solves <span class="tag">per frame</span></h2>
+    <div id="prod"></div>
+    <p class="note">Entry = (1) &times; (2). This is the score matrix in <code>score_mat</code>. HOTA calls <code>linear_sum_assignment(-score_mat)</code> on it, so the cost matrix is its negative. Highlighted cells are the winning assignment.</p>
+  </div>
+</div>
+
+<div id="verdict" class="verdict"></div>
+
+<div class="card" style="margin-top:14px">
+  <h2>How the global table gets built</h2>
+  <div id="contrib"></div>
+  <p class="note">For each frame, every GT/tracker pair adds IoU / (row sum + column sum &minus; IoU) to a running total. The global score is then total / (GT frames + tracker frames &minus; total). Dimmed rows are frames in the future relative to the one you're viewing, and they are used anyway. That is why this is not an online quantity, and why the tracker could never compute it live.</p>
+</div>
+
+<script>
+const W = 60, H = 60;
+const G = ['A','B'], T = ['T1','T2'];
+const gt = [
+  {A:[20,40],  B:[220,70]},
+  {A:[70,40],  B:[170,70]},
+  {A:[120,40], B:[120,70]},
+  {A:[170,40], B:[70,70]},
+  {A:[220,40], B:[20,70]},
+];
+const tr = [
+  {T1:[20,41],  T2:[220,71]},
+  {T1:[70,41],  T2:[170,71]},
+  {T1:[120,57], T2:[120,53]},   // ambiguous crossing: boxes slightly swapped in position
+  {T1:[170,41], T2:[70,71]},
+  {T1:[220,41], T2:[20,71]},
+];
+
+function iou(a, b) {
+  const ox = Math.max(0, W - Math.abs(a[0]-b[0])), oy = Math.max(0, H - Math.abs(a[1]-b[1]));
+  const i = ox*oy; return i / (2*W*H - i);
+}
+// per-frame similarity matrices
+const sims = gt.map((g,t) => G.map(a => T.map(b => iou(g[a], tr[t][b]))));
+// same normalisation TrackEval uses: sim / (row sum + col sum - sim)
+const contrib = sims.map(s => s.map((row,i) => row.map((x,j) => {
+  const d = row.reduce((p,q)=>p+q,0) + s.reduce((p,r)=>p+r[j],0) - x;
+  return d > 0 ? x/d : 0;
+})));
+const total = G.map((_,i) => T.map((_,j) => contrib.reduce((p,c)=>p+c[i][j],0)));
+const frames = sims.length; // every GT and tracker ID appears in every frame
+const glob = total.map(row => row.map(x => x / (frames + frames - x)));
+
+const prods = sims.map(s => s.map((row,i) => row.map((x,j) => x*glob[i][j])));
+
+function bestAssign(m) {  // brute force 2x2
+  const a = m[0][0]+m[1][1], b = m[0][1]+m[1][0];
+  return a >= b ? [[0,0],[1,1]] : [[0,1],[1,0]];
+}
+const f = x => x.toFixed(2);
+function tableHTML(m, pick, rowLabels, colLabels, fmt=f) {
+  const set = new Set((pick||[]).map(p => p.join(',')));
+  let h = '<table><tr><th></th>' + colLabels.map(c => `<th class="T">${c}</th>`).join('') + '</tr>';
+  m.forEach((row,i) => {
+    h += `<tr><th class="${rowLabels[i]}">${rowLabels[i]}</th>` + row.map((x,j) => `<td class="${set.has(i+','+j)?'pick':''}">${fmt(x)}</td>`).join('') + '</tr>';
+  });
+  return h + '</table>';
+}
+const nameOf = pick => pick.map(([i,j]) => `${G[i]}&ndash;${T[j]}`).join(', ');
+
+function draw(t) {
+  document.getElementById('flabel').textContent = `Frame ${t}`;
+  document.getElementById('slider').value = t;
+  // scene
+  let s = '';
+  G.forEach(a => {
+    const [x,y] = gt[t][a];
+    s += `<rect x="${x/1+10}" y="${y/1+10}" width="${W}" height="${H}" fill="none" stroke="var(--${a})" stroke-width="2.5"/>`;
+    s += `<text x="${x+14}" y="${y+24}" fill="var(--${a})" font-size="14" font-weight="700">${a}</text>`;
+  });
+  T.forEach(b => {
+    const [x,y] = tr[t][b];
+    s += `<rect x="${x+10+2}" y="${y+10+2}" width="${W}" height="${H}" fill="none" stroke="var(--T)" stroke-width="2" stroke-dasharray="5 4"/>`;
+    s += `<text x="${b==='T1' ? x+16 : x+10+W-14}" y="${y+10+H-6}" fill="var(--T)" font-size="12" font-weight="700" text-anchor="${b==='T1' ? 'start' : 'end'}">${b}</text>`;
+  });
+  document.getElementById('scene').setAttribute('viewBox', '0 0 320 150');
+  document.getElementById('scene').innerHTML = `<g transform="scale(1)">${s}</g>`;
+
+  const sim = sims[t], pr = prods[t];
+  const byIou = bestAssign(sim), byHota = bestAssign(pr);
+  document.getElementById('iou').innerHTML = tableHTML(sim, byIou, G, T);
+  document.getElementById('glob').innerHTML = tableHTML(glob, null, G, T);
+  document.getElementById('prod').innerHTML = tableHTML(pr, byHota, G, T);
+
+  const flip = byIou.join('|') !== byHota.join('|');
+  const v = document.getElementById('verdict');
+  v.className = 'verdict ' + (flip ? 'flip' : 'same');
+  v.innerHTML = flip
+    ? `<strong>Frame ${t}: the two disagree.</strong> Matching on IoU alone would pick <strong>${nameOf(byIou)}</strong>, which swaps the IDs. HOTA's matrix picks <strong>${nameOf(byHota)}</strong>, because the global table says A&ndash;T1 and B&ndash;T2 have overlapped consistently across the whole video. This is where the "not just this frame" part of HOTA enters, even though the solve itself is still one matrix per frame.`
+    : `<strong>Frame ${t}: IoU alone and HOTA's matrix agree</strong> (${nameOf(byHota)}). The boxes are clear enough that the global factor doesn't change the answer. Try frame 2.`;
+
+  // contributions table
+  let c = '<table><tr><th>frame</th>' + G.flatMap(a => T.map(b => `<th>${a}&ndash;${b}</th>`)).join('') + '</tr>';
+  contrib.forEach((cf,k) => {
+    c += `<tr class="${k===t?'now':k>t?'future':''}"><th>${k}${k>t?' (future)':''}</th>` + G.flatMap((_,i) => T.map((_,j) => `<td>${f(cf[i][j])}</td>`)).join('') + '</tr>';
+  });
+  c += '<tr><th>total</th>' + G.flatMap((_,i) => T.map((_,j) => `<td><strong>${f(total[i][j])}</strong></td>`)).join('') + '</tr>';
+  c += '<tr><th>global score</th>' + G.flatMap((_,i) => T.map((_,j) => `<td><strong>${f(glob[i][j])}</strong></td>`)).join('') + '</tr></table>';
+  document.getElementById('contrib').innerHTML = c;
+}
+
+document.getElementById('slider').addEventListener('input', e => draw(+e.target.value));
+document.getElementById('prev').onclick = () => draw(Math.max(0, +document.getElementById('slider').value - 1));
+document.getElementById('next').onclick = () => draw(Math.min(frames-1, +document.getElementById('slider').value + 1));
+draw(2);
+</script>
+</body>
+</html>
